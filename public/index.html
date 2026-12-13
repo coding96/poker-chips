@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+  <meta name="theme-color" content="#0b1220" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>德州筹码</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>♠</text></svg>" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <section id="lobby" class="lobby" hidden>
+    <h1>♠ 德州筹码</h1>
+    <p class="sub">用实体牌发牌，手机管筹码、下注和位置</p>
+
+    <label class="field">你的名字
+      <input id="nameIn" maxlength="12" placeholder="比如：小明" autocomplete="nickname" />
+    </label>
+
+    <button id="backBtn" class="btn primary wide" hidden></button>
+
+    <div class="card">
+      <h2>加入房间</h2>
+      <div class="join-row">
+        <input id="codeIn" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="4 位房间码" />
+        <button id="joinBtn" class="btn primary">加入</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>创建房间</h2>
+      <div class="grid3">
+        <label class="field">带入<input id="cBuy" type="number" inputmode="numeric" value="200" /></label>
+        <label class="field">小盲<input id="cSb" type="number" inputmode="numeric" value="1" /></label>
+        <label class="field">大盲<input id="cBb" type="number" inputmode="numeric" value="2" /></label>
+      </div>
+      <button id="createBtn" class="btn primary wide">创建房间</button>
+    </div>
+  </section>
+
+  <section id="room" class="room" hidden>
+    <header class="bar">
+      <div class="room-code">房间 <b id="code">----</b></div>
+      <div class="bar-btns">
+        <button id="shareBtn" class="btn small">邀请</button>
+        <button id="menuBtn" class="btn small">菜单</button>
+      </div>
+    </header>
+    <div id="table" class="table"></div>
+    <div class="bottom">
+      <div id="panel" class="panel"></div>
+      <div id="log" class="log"></div>
+    </div>
+  </section>
+
+  <div id="conn" class="conn" hidden>连接中断，正在重连…</div>
+  <div id="toast" class="toast"></div>
+  <div id="modal" class="modal" hidden><div id="sheet" class="sheet"></div></div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
