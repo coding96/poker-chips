@@ -2,9 +2,9 @@
   'use strict';
 
   const STREET = { preflop: '翻牌前', flop: '翻牌', turn: '转牌', river: '河牌', showdown: '摊牌', done: '本手结束' };
-  const CHIPS = [1, 5, 25, 100, 500];
+  const CHIPS = [1, 5, 25, 100];
   // 显示槽位（百分比坐标）：0 = 正下方（自己），之后在屏幕上顺时针：左下、左上、正上、右上、右下
-  const SLOTS = [[50, 87], [16, 67], [16, 29], [50, 11], [84, 29], [84, 67]];
+  const SLOTS = [[50, 87], [12, 67], [12, 30], [50, 10], [88, 30], [88, 67]];
 
   const $ = (s) => document.querySelector(s);
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -93,7 +93,10 @@
     $('#lobby').hidden = true;
     $('#room').hidden = false;
     $('#code').textContent = c;
-    $('#table').innerHTML = '';
+    $('#board').innerHTML = '';
+    $('#fx').innerHTML = '';
+    prevS = null;
+    lastActId = null;
     $('#panel').innerHTML = '<div class="big-msg">连接中…</div>';
     $('#log').innerHTML = '';
     if (location.pathname !== `/r/${c}`) history.replaceState(null, '', `/r/${c}`);
@@ -168,7 +171,11 @@
   function render() {
     if (!S) return;
     const me = mySeat();
-    renderTable(me);
+    viewBase = me >= 0 ? me : 0;
+    const fx = diffFx(prevS, S);
+    prevS = S;
+    renderTable(me, fx.arriving);
+    fx.run();
     renderPanel(me);
     renderLog();
     renderDeal(me);
@@ -177,88 +184,220 @@
     wasMyTurn = !!myTurn;
   }
 
-  function renderTable(me) {
-    const base = me >= 0 ? me : 0;
+  /* ---------- 牌桌坐标（百分比） ---------- */
+  let viewBase = 0; // 自己的座位转到正下方
+  let prevS = null;
+  let lastActId = null;
+  const POT_XY = [50, 60];
+  const seatXY = (s) => SLOTS[(s - viewBase + 6) % 6];
+  // 每个显示位置的下注筹码 / 庄家按钮坐标（按槽位手动摆好，避开座位卡片和中间的牌位）
+  const BET_SLOTS = [[50, 70], [30, 67], [30, 32], [50, 27], [70, 32], [70, 67]];
+  const DEALER_SLOTS = [[63, 74], [24, 55], [24, 43], [37, 22], [76, 43], [76, 55]];
+  const slotOf = (s) => (s - viewBase + 6) % 6;
+  const betXY = (s) => BET_SLOTS[slotOf(s)];
+  const dealerXY = (s) => DEALER_SLOTS[slotOf(s)];
+  const at = ([x, y]) => `left:${x.toFixed(1)}%;top:${y.toFixed(1)}%`;
+
+  /* ---------- 筹码堆 ---------- */
+  const DENOMS = [[100, 'k100'], [25, 'k25'], [5, 'k5'], [1, 'k1']];
+  /** 把金额拆成 100/25/5/1 几摞筹码，每摞最多画 max 枚 */
+  function stackHtml(amount, max = 5) {
+    let rest = Math.max(0, amount);
+    const cols = [];
+    for (const [v, c] of DENOMS) {
+      const n = Math.floor(rest / v);
+      rest -= n * v;
+      if (!n) continue;
+      const k = Math.min(n, max);
+      const chips = Array.from({ length: k }, (_, i) => `<i class="ck ${c}" style="bottom:${i * 3.5}px"></i>`).join('');
+      cols.push(`<span class="stk" style="height:${15 + (k - 1) * 3.5}px">${chips}</span>`);
+    }
+    return `<span class="stacks">${cols.join('')}</span>`;
+  }
+
+  function renderTable(me, arriving) {
     const h = S.hand;
     let html = '<div class="felt"></div>' + centerHtml();
     for (let seat = 0; seat < 6; seat++) {
-      const [x, y] = SLOTS[(seat - base + 6) % 6];
+      const [x, y] = seatXY(seat);
       html += seatHtml(seat, me, x, y);
       const ps = hp(seat);
-      const bx = x + (50 - x) * 0.45;
-      const by = y + (50 - y) * 0.45;
       if (ps && isLive() && ps.bet > 0) {
-        html += `<div class="bet" style="left:${bx}%;top:${by}%"><i></i>${ps.bet}</div>`;
+        html += `<div class="bet ${arriving.has(seat) ? 'arrive' : ''}" style="${at(betXY(seat))}">${stackHtml(ps.bet)}<b>${ps.bet}</b></div>`;
       }
       if (h && h.street === 'done' && h.result) {
         const r = h.result.find((x) => x.seat === seat);
-        if (r && ps) html += `<div class="bet win" style="left:${bx}%;top:${by}%">+${r.amount}</div>`;
+        if (r && ps) html += `<div class="bet win ${arriving.has(seat) ? 'arrive late' : ''}" style="${at(betXY(seat))}">+${r.amount}</div>`;
       }
     }
-    $('#table').innerHTML = html;
+    if (h && S.seats[h.button] && h.ps[h.button]) html += `<div class="dealer-btn" style="${at(dealerXY(h.button))}">D</div>`;
+    $('#board').innerHTML = html;
   }
 
+  /** 中间：当前街 + 5 张公共牌位 + 底池筹码 */
   function centerHtml() {
     const h = S.hand;
     const { sb, bb } = S.settings;
-    if (!h) return `<div class="center"><div class="street">等待开始</div><div class="pot">—</div><div class="sub2">盲注 ${sb}/${bb}</div></div>`;
+    const cards = (n, glowFrom, glowTo) =>
+      `<div class="cards5">${[0, 1, 2, 3, 4]
+        .map((i) => `<span class="cd ${i < n ? 'back' : ''} ${i >= glowFrom && i < glowTo ? 'glow' : ''}"></span>`)
+        .join('')}</div>`;
+    if (!h) {
+      return `<div class="center"><div class="street">等待开始</div>${cards(0, 0, 0)}<div class="pot-line"><span class="pot">盲注 ${sb}/${bb}</span></div></div>`;
+    }
     let pot;
+    let chips = 0; // 中间画的筹码：只画已经收进底池的部分
     let sub = '';
+    const board = h.board || 0;
+    let glow = [0, 0];
     if (h.street === 'showdown') {
       pot = sum(h.pots.map((p) => p.amount));
+      chips = pot;
       sub = h.pots.length > 1 ? h.pots.map((p, i) => `${potName(i, h.pots.length)} ${p.amount}`).join(' · ') : '选出赢家';
     } else if (h.street === 'done') {
       pot = sum((h.result || []).map((r) => r.amount));
-      sub = `第 ${h.no} 手 · 盲注 ${sb}/${bb}`;
+      sub = `第 ${h.no} 手结束`;
     } else {
-      pot = potTotal();
+      pot = potTotal(); // 底池总额（含各人面前本轮的下注）
+      chips = pot - sum(h.order.map((s) => h.ps[s].bet));
       sub = h.currentBet > 0 ? `当前注 ${h.currentBet}` : `第 ${h.no} 手`;
-      if (h.pending) sub = h.pending.next === 'showdown' && !h.pending.deal.length ? '等待亮牌' : `等待发${h.pending.deal.map((s) => STREET[s]).join('、')}`;
+      if (h.pending) {
+        const n = { flop: 3, turn: 1, river: 1 };
+        const more = sum(h.pending.deal.map((s) => n[s]));
+        glow = [board, board + more];
+        sub = more ? `等待发${h.pending.deal.map((s) => STREET[s]).join('、')}` : '等待亮牌';
+      }
     }
-    return `<div class="center"><div class="street">${STREET[h.street]}</div>
-      <div class="pot"><small>底池</small> ${pot}</div><div class="sub2">${sub}</div></div>`;
+    return `<div class="center">
+      <div class="street">${STREET[h.street]}</div>
+      ${cards(board, glow[0], glow[1])}
+      <div class="pot-line">${chips > 0 ? stackHtml(chips, 4) : ''}<span class="pot">底池 <b>${pot}</b></span></div>
+      <div class="sub2">${sub}</div></div>`;
+  }
+
+  /* ---------- 动画：比较前后两个状态，决定要飞哪些筹码、冒哪些气泡 ---------- */
+  function diffFx(prev, cur) {
+    const jobs = [];
+    const arriving = new Set();
+    const h = cur.hand;
+    const acts = h ? h.order.map((s) => h.ps[s] && h.ps[s].last).filter(Boolean) : [];
+    const maxId = Math.max(0, ...acts.map((a) => a.id));
+    if (lastActId === null || !prev || !h) {
+      lastActId = Math.max(lastActId || 0, maxId); // 刚进房间：不回放旧操作
+      return { arriving, run: () => {} };
+    }
+    const ph = prev.hand && prev.hand.no === h.no ? prev.hand : null;
+    for (const s of h.order) {
+      const ps = h.ps[s];
+      if (!ps) continue;
+      // 操作气泡
+      if (ps.last && ps.last.id > lastActId) jobs.push(() => bubble(s, ps.last.text));
+      const before = ph && ph.ps[s] ? ph.ps[s].bet : 0;
+      // 下注：筹码从座位飞到面前
+      if (ps.bet > before && (!ph || ph.street === h.street)) {
+        arriving.add(s);
+        jobs.push(() => fly(seatXY(s), betXY(s), ps.bet - before, 0));
+      }
+      // 一轮结束：面前的筹码飞进底池
+      if (ph && before > 0 && ps.bet === 0) jobs.push(() => fly(betXY(s), POT_XY, before, 0));
+    }
+    lastActId = Math.max(lastActId, maxId);
+    // 这手结束：底池飞向赢家
+    if (ph && ph.street !== 'done' && h.street === 'done' && h.result) {
+      const delay = ph.order.some((s) => ph.ps[s].bet > 0) ? 450 : 0;
+      for (const r of h.result) {
+        arriving.add(r.seat);
+        jobs.push(() => fly(POT_XY, betXY(r.seat), r.amount, delay));
+      }
+    }
+    return { arriving, run: () => jobs.forEach((j) => j()) };
+  }
+
+  function fly(from, to, amount, delay) {
+    const el = document.createElement('div');
+    el.className = 'fly';
+    el.innerHTML = stackHtml(amount, 4);
+    el.style.cssText = at(from);
+    $('#fx').appendChild(el);
+    setTimeout(() => {
+      requestAnimationFrame(() => {
+        el.style.cssText = `${at(to)};opacity:1`;
+      });
+    }, delay + 20);
+    setTimeout(() => el.remove(), delay + 700);
+  }
+
+  function bubble(seat, text) {
+    const kind = /弃牌/.test(text) ? 'fold' : /过牌/.test(text) ? 'check' : /跟注|盲/.test(text) ? 'call' : 'raise';
+    const [x, y] = seatXY(seat);
+    const el = document.createElement('div');
+    el.className = `bubble ${kind}`;
+    el.textContent = text;
+    el.style.cssText = at([x, Math.max(6, y - 10)]);
+    $('#fx').appendChild(el);
+    setTimeout(() => el.remove(), 2800);
+  }
+
+  const AVATAR_COLORS = ['#e11d48', '#ea580c', '#ca8a04', '#16a34a', '#0891b2', '#2563eb', '#7c3aed', '#db2777'];
+  function avatarColor(name) {
+    let h = 0;
+    for (const ch of name) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+    return AVATAR_COLORS[h % AVATAR_COLORS.length];
+  }
+  /** 头像上的字：取名字第一个字；“小明 / 阿伟 / 老王 / 大刚”这类取第二个字，免得全是“小” */
+  function initial(name) {
+    const chars = Array.from(name.trim());
+    const c = chars.length > 1 && /^[小阿老大]$/.test(chars[0]) ? chars[1] : chars[0];
+    return c.toUpperCase();
   }
 
   function seatHtml(seat, me, x, y) {
     const style = `left:${x}%;top:${y}%`;
     const p = S.seats[seat];
     if (!p) {
-      const inner = me < 0 ? `<button class="sit-btn" data-sit="${seat}">坐下</button>` : '空位';
+      const inner = me < 0 ? `<button class="sit-btn" data-sit="${seat}">坐下</button>` : '<div class="avatar">空</div>';
       return `<div class="seat empty" style="${style}">${inner}</div>`;
     }
     const h = S.hand;
     const ps = hp(seat);
     const cls = ['seat'];
-    const parts = [];
+    const tags = [];
+    if (p.rebuys > 0) tags.push(`<span class="tag rebuy">补码×${p.rebuys}</span>`);
     if (isLive()) {
       if (!ps) {
-        cls.push('waiting');
-        parts.push('<span class="tag wait">等待下一手</span>');
-      } else {
-        if (ps.bet > 0) parts.push(`本轮 ${ps.bet}`);
-        if (ps.folded) {
-          cls.push('folded');
-          parts.push('<span class="tag fold">弃牌</span>');
-        } else if (ps.allIn) parts.push('<span class="tag allin">全下</span>');
-      }
-    } else if (p.stack === 0 && !p.away) parts.push('<span class="tag bust">已输光</span>');
+        if (!p.away) {
+          cls.push('waiting');
+          tags.push('<span class="tag wait">等待下一手</span>');
+        }
+      } else if (ps.folded) {
+        cls.push('folded');
+        tags.push('<span class="tag fold">弃牌</span>');
+      } else if (ps.allIn) tags.push('<span class="tag allin">全下</span>');
+    } else if (p.stack === 0 && !p.away) tags.push('<span class="tag bust">已输光</span>');
     if (p.away) {
       cls.push('away');
-      const wait = parts.findIndex((x) => x.includes('tag wait'));
-      if (wait >= 0) parts.splice(wait, 1);
-      parts.push('<span class="tag away">暂离</span>');
+      tags.push('<span class="tag away">暂离</span>');
+    }
+    if (!p.online) {
+      cls.push('offline');
+      tags.push('<span class="tag off">离线</span>');
     }
     if (h && h.toAct === seat) cls.push('turn');
+    if (h && h.street === 'done' && h.result && ps && h.result.some((r) => r.seat === seat)) cls.push('winner');
     if (seat === me) cls.push('me');
-    if (!p.online) cls.push('offline');
     const labels = ps && h.positions[seat] ? h.positions[seat] : [];
+    const canTake = p.away && me < 0 && !(isLive() && ps && !ps.folded);
     return `<div class="${cls.join(' ')}" style="${style}">
-      <div class="badges">${labels.map((l) => `<span class="pos pos-${l}">${l}</span>`).join('')}</div>
-      ${p.rebuys > 0 ? `<span class="rebuy-badge">补码×${p.rebuys}</span>` : ''}
-      <div class="name">${esc(p.name)}${seat === me ? '（我）' : ''}${p.online ? '' : ' <small>离线</small>'}</div>
-      <div class="stack">${p.stack}</div>
-      <div class="status">${parts.join(' ')}</div>
-      ${p.away && me < 0 && !(isLive() && ps && !ps.folded) ? `<button class="take-btn" data-take="${seat}">接手</button>` : ''}
+      <div class="avatar" style="background:${avatarColor(p.name)}">
+        ${esc(initial(p.name))}
+        <div class="badges">${labels.map((l) => `<span class="pos pos-${l}">${l}</span>`).join('')}</div>
+      </div>
+      <div class="plate">
+        <div class="name">${esc(p.name)}${seat === me ? '（我）' : ''}</div>
+        <div class="stack">${p.stack}</div>
+      </div>
+      <div class="status">${tags.join('')}</div>
+      ${canTake ? `<button class="take-btn" data-take="${seat}">接手</button>` : ''}
     </div>`;
   }
 

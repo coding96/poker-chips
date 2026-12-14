@@ -322,6 +322,7 @@ function startHand(prev) {
     minRaise: bb, // 最小加注增量 = 上一次完整加注的增量
     toAct: null,
     pending: null, // { next, deal }：下注轮结束，等待确认发牌/亮牌
+    board: 0, // 已发的公共牌张数（0/3/4/5），给前端画牌位
     pots: null,
     result: null,
     positions: computePositions(order),
@@ -349,6 +350,7 @@ function postBlind(state, seat, amount, label) {
   const amt = Math.min(amount, state.seats[seat].stack);
   put(state, seat, amt);
   addLog(state, `${nameOf(state, seat)} ${label} ${amt}${state.hand.ps[seat].allIn ? '（全下）' : ''}`);
+  state.hand.ps[seat].last = { id: state.logSeq, text: `${label} ${amt}` };
 }
 
 /* ------------------------------------------------------------------ 下注 */
@@ -405,6 +407,7 @@ function act(prev, seat, action) {
   const name = pl.name;
   const toCall = hand.currentBet - p.bet;
   let type = action && action.type;
+  let short = '';
 
   if (type === 'bet') type = 'raise';
   if (type === 'raise') {
@@ -419,17 +422,20 @@ function act(prev, seat, action) {
     case 'fold':
       p.folded = true;
       addLog(state, `${name} 弃牌`);
+      short = '弃牌';
       break;
 
     case 'check':
       if (toCall > 0) fail(`需要跟注 ${toCall}，不能过牌`);
       addLog(state, `${name} 过牌`);
+      short = '过牌';
       break;
 
     case 'call': {
       if (toCall <= 0) fail('现在不需要跟注，可以过牌');
       put(state, seat, Math.min(toCall, pl.stack));
       addLog(state, p.allIn ? `${name} 全下跟注 ${p.bet}` : `${name} 跟注 ${p.bet}`);
+      short = p.allIn ? `全下 ${p.bet}` : `跟注 ${p.bet}`;
       break;
     }
 
@@ -444,6 +450,7 @@ function act(prev, seat, action) {
       hand.currentBet = to;
       put(state, seat, to - p.bet);
       addLog(state, verb === '下注' ? `${name} 下注 ${to}` : `${name} 加注到 ${to}`);
+      short = verb === '下注' ? `下注 ${to}` : `加注到 ${to}`;
       break;
     }
 
@@ -453,6 +460,7 @@ function act(prev, seat, action) {
       if (to <= hand.currentBet) {
         put(state, seat, pl.stack);
         addLog(state, `${name} 全下跟注 ${to}`);
+        short = `全下 ${to}`;
       } else {
         if (!canReopen(hand, p)) fail('之前的全下不足一次完整加注，你只能跟注或弃牌');
         const inc = to - hand.currentBet;
@@ -461,6 +469,7 @@ function act(prev, seat, action) {
         hand.currentBet = to;
         put(state, seat, pl.stack);
         addLog(state, `${name} 全下 ${to}${full ? '' : '（不足一次完整加注）'}`);
+        short = `全下 ${to}`;
       }
       break;
     }
@@ -471,6 +480,7 @@ function act(prev, seat, action) {
 
   p.acted = true;
   p.actedLevel = hand.currentBet;
+  p.last = { id: state.logSeq, text: short }; // 给前端显示操作气泡
   advance(state, seat);
   return state;
 }
@@ -528,6 +538,7 @@ function confirmStreet(prev, byName) {
   const { next } = hand.pending;
   hand.pending = null;
   if (byName) addLog(state, `${byName} 点了确认`);
+  hand.board = { flop: 3, turn: 4, river: 5, showdown: 5 }[next];
   if (next === 'showdown') {
     toShowdown(state);
   } else {

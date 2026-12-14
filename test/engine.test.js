@@ -515,3 +515,34 @@ test('零和检查：所有人（含已离场）的盈亏合计；打牌中不�
   s = E.sit(s, 1, { id: 'n', name: '新人' }, { stack: 50, totalBuyIn: 100 });
   assert.equal(E.netBalance(s), 0, '有人输 50、有人赢 50，合计回到 0');
 });
+
+test('操作气泡文字和公共牌张数', () => {
+  let s = table({ 0: 100, 1: 100, 2: 100 });
+  s = E.startHand(s);
+  assert.equal(s.hand.board, 0);
+  assert.equal(s.hand.ps[1].last.text, '小盲 1');
+  assert.equal(s.hand.ps[2].last.text, '大盲 2');
+  s = E.act(s, 0, { type: 'raise', amount: 6 });
+  assert.equal(s.hand.ps[0].last.text, '加注到 6');
+  const id0 = s.hand.ps[0].last.id;
+  s = E.act(s, 1, { type: 'call' });
+  assert.equal(s.hand.ps[1].last.text, '跟注 6');
+  assert.ok(s.hand.ps[1].last.id > id0, 'id 递增，前端据此判断是不是新操作');
+  s = E.act(s, 2, { type: 'call' });
+  assert.equal(s.hand.board, 0, '确认前还没发翻牌');
+  s = E.confirmStreet(s);
+  assert.equal(s.hand.board, 3);
+  s = E.act(s, 1, { type: 'check' });
+  assert.equal(s.hand.ps[1].last.text, '过牌');
+  s = E.act(s, 2, { type: 'bet', amount: 10 });
+  assert.equal(s.hand.ps[2].last.text, '下注 10');
+  s = E.act(s, 0, { type: 'fold' });
+  assert.equal(s.hand.ps[0].last.text, '弃牌');
+  s = E.act(s, 1, { type: 'allin' });
+  assert.equal(s.hand.ps[1].last.text, '全下 94');
+  s = E.act(s, 2, { type: 'call' });
+  assert.equal(s.hand.ps[2].last.text, '全下 94');
+  assert.deepEqual(s.hand.pending.deal, ['turn', 'river']);
+  s = E.confirmStreet(s);
+  assert.equal(s.hand.board, 5, '全下后一次发完，板面 5 张');
+});
