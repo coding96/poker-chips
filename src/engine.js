@@ -55,6 +55,7 @@ function createTable(settings) {
     button: -1,
     handNo: 0,
     hand: null,
+    departed: [], // 已离场玩家的结算记录
     log: [],
     logSeq: 0,
   };
@@ -109,18 +110,81 @@ function computePositions(order) {
 
 /* ------------------------------------------------------------------ 座位 */
 
-function sit(prev, seat, player) {
+function cleanName(name) {
+  const n = String(name ?? '').trim().slice(0, 12);
+  if (!n) fail('请先输入名字');
+  return n;
+}
+
+function newSeat(state, id, name, stack) {
+  return { id, name, stack, totalBuyIn: stack, rebuys: 0, away: false };
+}
+
+/** 离场的人记到 departed 里，方便最后结算 */
+function depart(state, p) {
+  const net = p.stack - p.totalBuyIn;
+  state.departed = state.departed || [];
+  state.departed.push({ name: p.name, stack: p.stack, totalBuyIn: p.totalBuyIn, net });
+  return net;
+}
+const netText = (net) => `${net >= 0 ? '赢' : '输'} ${Math.abs(net)}`;
+
+/** 解析玩家自己填的筹码 / 带入（不填就用默认值） */
+function readChips(chips, defStack, defBuyIn) {
+  const c = chips || {};
+  const blank = (v) => v === undefined || v === null || v === '';
+  return {
+    stack: blank(c.stack) ? defStack : toInt(c.stack, '筹码', 0),
+    totalBuyIn: blank(c.totalBuyIn) ? defBuyIn : toInt(c.totalBuyIn, '带入', 0),
+  };
+}
+
+/**
+ * 入座。chips 可选：{ stack, totalBuyIn }，用于新开一桌时接着之前的筹码和带入继续算。
+ */
+function sit(prev, seat, player, chips) {
   const state = clone(prev);
   seat = checkSeat(seat);
   if (!player || !player.id) fail('缺少玩家信息');
   if (state.seats[seat]) fail('这个座位已经有人了');
   if (state.seats.some((p) => p && p.id === player.id)) fail('你已经坐在别的座位上了');
-  const name = String(player.name ?? '').trim().slice(0, 12);
-  if (!name) fail('请先输入名字');
+  const name = cleanName(player.name);
   const { buyIn } = state.settings;
-  state.seats[seat] = { id: player.id, name, stack: buyIn, totalBuyIn: buyIn };
-  addLog(state, `${name} 坐下，带入 ${buyIn}${isLive(state) ? '（下一手加入）' : ''}`);
+  const { stack, totalBuyIn } = readChips(chips, buyIn, buyIn);
+  state.seats[seat] = { ...newSeat(state, player.id, name, stack), totalBuyIn };
+  const later = isLive(state) ? '（下一手加入）' : '';
+  if (stack === buyIn && totalBuyIn === buyIn) addLog(state, `${name} 坐下，带入 ${buyIn}${later}`);
+  else addLog(state, `${name} 坐下，筹码 ${stack}，带入 ${totalBuyIn}（${netText(stack - totalBuyIn)}）${later}`);
   return state;
+}
+
+/** 玩家修改自己的筹码 / 带入（两手之间，或本手已弃牌） */
+function adjustChips(prev, seat, chips) {
+  const state = clone(prev);
+  seat = checkSeat(seat);
+  const p = state.seats[seat];
+  if (!p) fail('这个座位是空的');
+  if (inLiveHand(state, seat) && !state.hand.ps[seat].folded) fail('这一手还没打完，打完（或弃牌后）再改');
+  const { stack, totalBuyIn } = readChips(chips, p.stack, p.totalBuyIn);
+  if (stack === p.stack && totalBuyIn === p.totalBuyIn) fail('数字没有变化');
+  const parts = [];
+  if (stack !== p.stack) parts.push(`筹码 ${p.stack} → ${stack}`);
+  if (totalBuyIn !== p.totalBuyIn) parts.push(`带入 ${p.totalBuyIn} → ${totalBuyIn}`);
+  p.stack = stack;
+  p.totalBuyIn = totalBuyIn;
+  addLog(state, `${p.name} 修改了自己的${parts.join('，')}`);
+  return state;
+}
+
+/**
+ * 全桌盈亏合计（含已离场的人）。只在两手之间有意义（打牌时有筹码在底池里），
+ * 打牌中返回 null。正常应该是 0。
+ */
+function netBalance(state) {
+  if (isLive(state)) return null;
+  const seated = state.seats.reduce((a, p) => a + (p ? p.stack - p.totalBuyIn : 0), 0);
+  const gone = (state.departed || []).reduce((a, d) => a + d.net, 0);
+  return seated + gone;
 }
 
 function leave(prev, seat) {
@@ -130,8 +194,55 @@ function leave(prev, seat) {
   if (!p) fail('这个座位是空的');
   if (inLiveHand(state, seat)) fail('这一手还没打完，只能在两手之间离座');
   state.seats[seat] = null;
-  const net = p.stack - p.totalBuyIn;
-  addLog(state, `${p.name} 离座（剩余 ${p.stack}，${net >= 0 ? '赢' : '输'} ${Math.abs(net)}）`);
+  const net = depart(state, p);
+  addLog(state, `${p.name} 离座结算（剩余 ${p.stack}，${netText(net)}）`);
+  return state;
+}
+
+/** 暂时离席（保留座位和筹码，不参与发牌）/ 回到座位 */
+function setAway(prev, seat, away) {
+  const state = clone(prev);
+  seat = checkSeat(seat);
+  const p = state.seats[seat];
+  if (!p) fail('这个座位是空的');
+  if (away) {
+    if (p.away) fail(`${p.name} 已经是暂离状态`);
+    if (inLiveHand(state, seat) && !state.hand.ps[seat].folded) fail('这一手还没打完，弃牌或打完后再暂离');
+    p.away = true;
+    addLog(state, `${p.name} 暂时离席（保留座位和 ${p.stack} 筹码）`);
+  } else {
+    if (!p.away) fail('你没有暂离');
+    p.away = false;
+    addLog(state, `${p.name} 回到座位${isLive(state) ? '（下一手加入）' : ''}`);
+  }
+  return state;
+}
+
+/**
+ * 新玩家接手一个暂离的座位。
+ * mode = 'inherit'：直接继承整个座位（筹码、累计带入、补码次数、盈亏都不变），只把名字换成新玩家
+ * mode = 'fresh'  ：原玩家结算离场，新玩家拿新的带入筹码
+ */
+function takeOver(prev, seat, player, mode) {
+  const state = clone(prev);
+  seat = checkSeat(seat);
+  const old = state.seats[seat];
+  if (!old || !old.away) fail('这个座位不是暂离状态，不能接手');
+  if (inLiveHand(state, seat)) fail('这一手打完后才能接手');
+  if (!player || !player.id) fail('缺少玩家信息');
+  if (state.seats.some((p) => p && p.id === player.id)) fail('你已经坐在别的座位上了');
+  if (mode !== 'inherit' && mode !== 'fresh') fail('请选择继承筹码还是拿新筹码');
+  const name = cleanName(player.name);
+  const later = isLive(state) ? '（下一手加入）' : '';
+  if (mode === 'inherit') {
+    state.seats[seat] = { ...old, id: player.id, name, away: false };
+    addLog(state, `${name} 接手 ${old.name} 的座位和 ${old.stack} 筹码${later}`);
+  } else {
+    const net = depart(state, old);
+    const { buyIn } = state.settings;
+    state.seats[seat] = newSeat(state, player.id, name, buyIn);
+    addLog(state, `${old.name} 结算离场（剩余 ${old.stack}，${netText(net)}），${name} 坐下，带入 ${buyIn}${later}`);
+  }
   return state;
 }
 
@@ -144,7 +255,8 @@ function rebuy(prev, seat) {
   const { buyIn } = state.settings;
   p.stack += buyIn;
   p.totalBuyIn += buyIn;
-  addLog(state, `${p.name} 补码 +${buyIn}（累计带入 ${p.totalBuyIn}）`);
+  p.rebuys = (p.rebuys || 0) + 1;
+  addLog(state, `${p.name} 补码 +${buyIn}（第 ${p.rebuys} 次，累计带入 ${p.totalBuyIn}）`);
   return state;
 }
 
@@ -164,9 +276,9 @@ function startHand(prev) {
   if (isLive(state)) fail('这一手还没打完');
   const eligible = [];
   for (let i = 0; i < MAX_SEATS; i++) {
-    if (state.seats[i] && state.seats[i].stack > 0) eligible.push(i);
+    if (state.seats[i] && state.seats[i].stack > 0 && !state.seats[i].away) eligible.push(i);
   }
-  if (eligible.length < 2) fail('至少需要 2 位有筹码的玩家才能开始');
+  if (eligible.length < 2) fail('至少需要 2 位在座且有筹码的玩家才能开始');
 
   // BTN 顺时针移到下一位有筹码的玩家
   let button = eligible[0];
@@ -209,6 +321,7 @@ function startHand(prev) {
     currentBet: bb,
     minRaise: bb, // 最小加注增量 = 上一次完整加注的增量
     toAct: null,
+    pending: null, // { next, deal }：下注轮结束，等待确认发牌/亮牌
     pots: null,
     result: null,
     positions: computePositions(order),
@@ -285,6 +398,7 @@ function act(prev, seat, action) {
   const state = clone(prev);
   const hand = state.hand;
   if (!isLive(state) || !BET_STREETS.includes(hand.street)) fail('现在不是下注阶段');
+  if (hand.pending) fail('请先确认发牌');
   if (hand.toAct !== seat) fail('还没轮到你');
   const p = hand.ps[seat];
   const pl = state.seats[seat];
@@ -388,15 +502,40 @@ function endStreet(state) {
   hand.minRaise = state.settings.bb;
   hand.toAct = null;
 
+  // 每一轮下注结束都暂停，等有人确认“牌已发好 / 已亮牌”后才进入下一步
+  const idx = BET_STREETS.indexOf(hand.street);
   const canBet = hand.order.filter((s) => !hand.ps[s].folded && !hand.ps[s].allIn);
-  if (hand.street === 'river' || canBet.length <= 1) {
-    if (hand.street !== 'river') addLog(state, '没有人还能继续下注，直接摊牌');
-    toShowdown(state);
-    return;
+  const ended = `${STREET_NAMES[hand.street]}${hand.street === 'preflop' ? '' : '圈'}下注结束`;
+  if (hand.street === 'river') {
+    hand.pending = { next: 'showdown', deal: [] };
+    addLog(state, `${ended}，请亮牌`);
+  } else if (canBet.length <= 1) {
+    const deal = BET_STREETS.slice(idx + 1);
+    hand.pending = { next: 'showdown', deal };
+    addLog(state, `${ended}，没有人还能继续下注，请发完${deal.map((s) => STREET_NAMES[s]).join('、')}后亮牌`);
+  } else {
+    const next = BET_STREETS[idx + 1];
+    hand.pending = { next, deal: [next] };
+    addLog(state, `${ended}，请发${STREET_NAMES[next]}`);
   }
-  hand.street = BET_STREETS[BET_STREETS.indexOf(hand.street) + 1];
-  addLog(state, `—— ${STREET_NAMES[hand.street]} ——`);
-  hand.toAct = nextToAct(hand, hand.button);
+}
+
+/** 确认牌已发好（或已亮牌），进入下一轮下注或摊牌分池。 */
+function confirmStreet(prev, byName) {
+  const state = clone(prev);
+  const hand = state.hand;
+  if (!hand || !hand.pending) fail('现在不需要确认');
+  const { next } = hand.pending;
+  hand.pending = null;
+  if (byName) addLog(state, `${byName} 点了确认`);
+  if (next === 'showdown') {
+    toShowdown(state);
+  } else {
+    hand.street = next;
+    addLog(state, `—— ${STREET_NAMES[next]} ——`);
+    hand.toAct = nextToAct(hand, hand.button);
+  }
+  return state;
 }
 
 /* ------------------------------------------------------------------ 底池 */
@@ -525,11 +664,16 @@ module.exports = {
   createTable,
   normalizeSettings,
   sit,
+  adjustChips,
+  netBalance,
   leave,
+  setAway,
+  takeOver,
   rebuy,
   updateSettings,
   startHand,
   act,
+  confirmStreet,
   legalActions,
   settleShowdown,
   computePots,

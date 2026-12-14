@@ -171,6 +171,7 @@
     renderTable(me);
     renderPanel(me);
     renderLog();
+    renderDeal(me);
     const myTurn = me >= 0 && S.legal && S.legal.seat === me;
     if (myTurn && !wasMyTurn && navigator.vibrate) navigator.vibrate(120);
     wasMyTurn = !!myTurn;
@@ -212,6 +213,7 @@
     } else {
       pot = potTotal();
       sub = h.currentBet > 0 ? `当前注 ${h.currentBet}` : `第 ${h.no} 手`;
+      if (h.pending) sub = h.pending.next === 'showdown' && !h.pending.deal.length ? '等待亮牌' : `等待发${h.pending.deal.map((s) => STREET[s]).join('、')}`;
     }
     return `<div class="center"><div class="street">${STREET[h.street]}</div>
       <div class="pot"><small>底池</small> ${pot}</div><div class="sub2">${sub}</div></div>`;
@@ -239,16 +241,24 @@
           parts.push('<span class="tag fold">弃牌</span>');
         } else if (ps.allIn) parts.push('<span class="tag allin">全下</span>');
       }
-    } else if (p.stack === 0) parts.push('<span class="tag bust">已输光</span>');
+    } else if (p.stack === 0 && !p.away) parts.push('<span class="tag bust">已输光</span>');
+    if (p.away) {
+      cls.push('away');
+      const wait = parts.findIndex((x) => x.includes('tag wait'));
+      if (wait >= 0) parts.splice(wait, 1);
+      parts.push('<span class="tag away">暂离</span>');
+    }
     if (h && h.toAct === seat) cls.push('turn');
     if (seat === me) cls.push('me');
     if (!p.online) cls.push('offline');
     const labels = ps && h.positions[seat] ? h.positions[seat] : [];
     return `<div class="${cls.join(' ')}" style="${style}">
       <div class="badges">${labels.map((l) => `<span class="pos pos-${l}">${l}</span>`).join('')}</div>
+      ${p.rebuys > 0 ? `<span class="rebuy-badge">补码×${p.rebuys}</span>` : ''}
       <div class="name">${esc(p.name)}${seat === me ? '（我）' : ''}${p.online ? '' : ' <small>离线</small>'}</div>
       <div class="stack">${p.stack}</div>
       <div class="status">${parts.join(' ')}</div>
+      ${p.away && me < 0 && !(isLive() && ps && !ps.folded) ? `<button class="take-btn" data-take="${seat}">接手</button>` : ''}
     </div>`;
   }
 
@@ -259,6 +269,12 @@
       P.innerHTML = `<div class="big-msg">👆 点桌上的 <b>「坐下」</b> 入座${isLive() ? '<br>（这一手正在进行，下一手开始加入）' : ''}</div>`;
       return;
     }
+    if (S.seats[me].away) {
+      const p = S.seats[me];
+      P.innerHTML = `<div class="big-msg">☕ 你已<b>暂时离席</b>，座位和 <b>${p.stack}</b> 筹码都保留着<br><small>暂离期间不会给你发牌；有人可能会接手这个座位</small></div>
+        <button class="btn primary wide" data-p="back">我回来了</button>`;
+      return;
+    }
     if (!h || h.street === 'done') return panelBetween(P, me);
     if (h.street === 'showdown') return panelShowdown(P, me);
     return panelBetting(P, me);
@@ -267,7 +283,7 @@
   function panelBetween(P, me) {
     const h = S.hand;
     const p = S.seats[me];
-    const ready = S.seats.filter((x) => x && x.stack > 0).length;
+    const ready = S.seats.filter((x) => x && x.stack > 0 && !x.away).length;
     let result = '';
     if (h && h.result && h.result.length) {
       result = `<div class="result">${h.result
@@ -282,11 +298,12 @@
         <div><span>盈亏</span><b class="${net >= 0 ? 'pos-num' : 'neg-num'}">${net >= 0 ? '+' : ''}${net}</b></div>
       </div>
       ${result}
+      ${balanceWarn()}
       <div class="row">
         ${p.stack === 0 ? `<button class="btn" data-p="rebuy">补码 +${S.settings.buyIn}</button>` : ''}
         <button class="btn primary" data-p="start" ${ready < 2 ? 'disabled' : ''}>开始第 ${S.handNo + 1} 手</button>
       </div>
-      <div class="hint info">${ready < 2 ? '至少需要 2 位有筹码的玩家' : '发好牌后，任何一位玩家点「开始」即可'}</div>`;
+      <div class="hint info">${ready < 2 ? '至少需要 2 位在座且有筹码的玩家' : '发好牌后，任何一位玩家点「开始」即可'}</div>`;
   }
 
   function panelShowdown(P) {
@@ -382,7 +399,7 @@
         </div>
         <div class="hint ${raiseOk || !hint ? 'info' : ''}">${hint}</div>
       </div>
-      ${L ? '' : `<div class="wait-banner">${ps.folded ? '你已弃牌 · ' : ps.allIn ? '你已全下 · ' : ''}等待 ${esc(actor)} 操作</div>`}`;
+      ${L ? '' : `<div class="wait-banner">${ps.folded ? '你已弃牌 · ' : ps.allIn ? '你已全下 · ' : ''}${h.pending ? '等待确认发牌' : `等待 ${esc(actor)} 操作`}</div>`}`;
   }
 
   function renderLog() {
@@ -402,16 +419,12 @@
   }
 
   $('#table').addEventListener('click', async (e) => {
+    const tk = e.target.closest('[data-take]');
+    if (tk) return openTakeover(Number(tk.dataset.take));
     const b = e.target.closest('[data-sit]');
     if (!b) return;
     keepAwake();
-    const seat = Number(b.dataset.sit);
-    let name = getName();
-    if (!name) {
-      name = await askName();
-      if (!name) return;
-    }
-    send('sit', { seat, name });
+    openSit(Number(b.dataset.sit));
   });
 
   $('#panel').addEventListener('click', (e) => {
@@ -424,6 +437,7 @@
     const L = S.legal && S.legal.seat === me ? S.legal : null;
 
     if (b.dataset.p === 'start') return send('start');
+    if (b.dataset.p === 'back') return send('away', { away: false });
     if (b.dataset.p === 'rebuy') return send('rebuy', { seat: me });
     if (b.dataset.p === 'settle') return send('showdown', { winners: sdSel.map((x) => [...x]) });
     if (b.dataset.sd) {
@@ -452,13 +466,24 @@
       put = Math.max(0, Math.min(put, p.stack));
       return render();
     }
+    if (busy) return;
     if (b.dataset.a === 'fold') {
       if (L.canCheck && !confirm('现在可以免费过牌，确定要弃牌吗？')) return;
+      Sound.say('Fold');
       return send('action', { type: 'fold' });
     }
-    if (b.dataset.a === 'call') return send('action', { type: L.canCheck ? 'check' : 'call' });
+    if (b.dataset.a === 'call') {
+      if (L.canCheck) Sound.say('Check');
+      else {
+        Sound.chip();
+        Sound.say(L.toCall >= p.stack ? 'All in' : 'Call');
+      }
+      return send('action', { type: L.canCheck ? 'check' : 'call' });
+    }
     if (b.dataset.a === 'raise') {
       const allIn = put >= p.stack;
+      Sound.chip();
+      Sound.say(allIn ? 'All in' : L.isBet ? `Bet ${bet + put}` : `Raise to ${bet + put}`);
       return send('action', allIn ? { type: 'allin' } : { type: 'raise', amount: bet + put });
     }
   });
@@ -477,28 +502,77 @@
     if (e.target.id === 'modal') closeSheet();
   });
 
-  function askName() {
-    return new Promise((resolve) => {
-      openSheet(
-        `<h3>你的名字</h3>
-         <label class="field"><input id="askNameIn" maxlength="12" placeholder="比如：小明" value="${esc(getName())}" /></label>
-         <button class="btn primary center-text" data-ok>坐下</button>
-         <button class="btn center-text" data-cancel>取消</button>`,
-        (e) => {
-          if (e.target.closest('[data-cancel]')) {
-            closeSheet();
-            resolve('');
-          } else if (e.target.closest('[data-ok]')) {
-            const n = $('#askNameIn').value.trim();
-            if (!n) return toast('请输入名字');
-            setName(n);
-            closeSheet();
-            resolve(n);
-          }
-        },
-      );
-      setTimeout(() => $('#askNameIn') && $('#askNameIn').focus(), 50);
-    });
+  /** 筹码 / 带入两个输入框 + 实时显示盈亏 */
+  function chipFields(stack, buyIn) {
+    return `<div class="grid2">
+        <label class="field">筹码<input id="fStack" type="number" inputmode="numeric" min="0" onfocus="this.select()" value="${stack}" /></label>
+        <label class="field">带入<input id="fBuy" type="number" inputmode="numeric" min="0" onfocus="this.select()" value="${buyIn}" /></label>
+      </div>
+      <div class="net-preview" id="fNet"></div>`;
+  }
+  function bindNetPreview() {
+    const upd = () => {
+      const s = Number($('#fStack').value);
+      const b = Number($('#fBuy').value);
+      const n = s - b;
+      $('#fNet').innerHTML = Number.isFinite(n) ? `盈亏 <b class="${n >= 0 ? 'pos-num' : 'neg-num'}">${n >= 0 ? '+' : ''}${n}</b>` : '';
+    };
+    $('#fStack').addEventListener('input', upd);
+    $('#fBuy').addEventListener('input', upd);
+    upd();
+  }
+
+  function openSit(seat) {
+    const buyIn = S.settings.buyIn;
+    openSheet(
+      `<h3>坐下</h3>
+       <label class="field">你的名字<input id="sitName" maxlength="12" placeholder="比如：小明" value="${esc(getName())}" /></label>
+       ${chipFields(buyIn, buyIn)}
+       <p class="tip">新开一桌、想接着之前的输赢？把<b>筹码</b>改成你现在手上的数，<b>带入</b>改成你一共买入的数。正常新开就不用改。</p>
+       <button class="btn primary center-text" data-ok>坐下</button>
+       <button class="btn center-text" data-cancel>取消</button>`,
+      async (e) => {
+        if (e.target.closest('[data-cancel]')) return closeSheet();
+        if (!e.target.closest('[data-ok]')) return;
+        const name = $('#sitName').value.trim();
+        if (!name) return toast('请输入名字');
+        setName(name);
+        const r = await send('sit', { seat, name, stack: $('#fStack').value, totalBuyIn: $('#fBuy').value });
+        if (r && r.ok) closeSheet();
+      },
+    );
+    bindNetPreview();
+    if (!getName()) setTimeout(() => $('#sitName') && $('#sitName').focus(), 50);
+  }
+
+  function openAdjust() {
+    const me = mySeat();
+    if (me < 0) return;
+    const p = S.seats[me];
+    openSheet(
+      `<h3>修改我的筹码 / 带入</h3>
+       ${chipFields(p.stack, p.totalBuyIn)}
+       <p class="tip">改完会记在操作记录里，所有人都能看到。</p>
+       <button class="btn primary center-text" data-save>保存</button>
+       <button class="btn center-text" data-close>取消</button>`,
+      async (e) => {
+        if (e.target.closest('[data-close]')) return closeSheet();
+        if (!e.target.closest('[data-save]')) return;
+        const r = await send('adjust', { stack: $('#fStack').value, totalBuyIn: $('#fBuy').value });
+        if (r && r.ok) {
+          toast('已修改');
+          closeSheet();
+        }
+      },
+    );
+    bindNetPreview();
+  }
+
+  /** 全桌盈亏不是零和时的提醒（只在两手之间检查） */
+  function balanceWarn() {
+    const b = S.balance;
+    if (b == null || b === 0) return '';
+    return `<div class="warn">⚠️ 全桌盈亏合计 <b>${b > 0 ? '+' : ''}${b}</b>，不是零和。请大家在「菜单 → 修改我的筹码 / 带入」里核对一下</div>`;
   }
 
   const shareUrl = () => `${location.origin}/r/${code}`;
@@ -537,15 +611,40 @@
         ({ p, net }) =>
           `<tr><td>${esc(p.name)}</td><td>${p.stack}</td><td>${p.totalBuyIn}</td><td class="${net >= 0 ? 'pos-num' : 'neg-num'}">${net >= 0 ? '+' : ''}${net}</td></tr>`,
       )
+      .join('') + (S.departed || [])
+      .map(
+        (d) =>
+          `<tr class="gone"><td>${esc(d.name)}（已离场）</td><td>${d.stack}</td><td>${d.totalBuyIn}</td><td class="${d.net >= 0 ? 'pos-num' : 'neg-num'}">${d.net >= 0 ? '+' : ''}${d.net}</td></tr>`,
+      )
+      .join('');
+    const meP = me >= 0 ? S.seats[me] : null;
+    const inHand = isLive() && hp(me) && !hp(me).folded;
+    const markAway = S.seats
+      .map((p, i) =>
+        p && i !== me && !p.away && !p.online && me >= 0 && !(isLive() && hp(i) && !hp(i).folded)
+          ? `<button class="btn" data-m="markaway" data-seat="${i}">☕ 把离线的 ${esc(p.name)} 设为暂离</button>`
+          : '',
+      )
       .join('');
     openSheet(
       `<h3>房间 ${S.code} · 盲注 ${S.settings.sb}/${S.settings.bb} · 带入 ${S.settings.buyIn}</h3>
        ${rows ? `<table class="scores"><tr><td>玩家</td><td>筹码</td><td>带入</td><td>盈亏</td></tr>${rows}</table>` : ''}
+       ${balanceWarn()}
        <button class="btn" data-m="share">📨 邀请朋友（房间号 ${S.code}）</button>
        <button class="btn" data-m="undo" ${S.canUndo && me >= 0 ? '' : 'disabled'}>↩️ 撤销上一步</button>
+       <button class="btn" data-m="adjust" ${meP && !inHand ? '' : 'disabled'}>✏️ 修改我的筹码 / 带入${inHand ? '（弃牌或这手打完后）' : ''}</button>
        <button class="btn" data-m="rebuy" ${me >= 0 ? '' : 'disabled'}>💰 给玩家补码（+${S.settings.buyIn}）</button>
-       <button class="btn" data-m="settings" ${me >= 0 && between ? '' : 'disabled'}>⚙️ 修改盲注 / 带入${between ? '' : '（两手之间才能改）'}</button>
-       <button class="btn" data-m="leave" ${me >= 0 && !(isLive() && hp(me)) ? '' : 'disabled'}>🚪 离座${isLive() && hp(me) ? '（这手打完才能离座）' : ''}</button>
+       <button class="btn" data-m="settings" ${me >= 0 && between ? '' : 'disabled'}>⚙️ 修改房间设置（盲注 / 默认带入）${between ? '' : '（两手之间才能改）'}</button>
+       ${
+         meP && meP.away
+           ? '<button class="btn" data-m="back">🙋 我回来了</button>'
+           : `<button class="btn" data-m="away" ${meP && !inHand ? '' : 'disabled'}>☕ 暂时离席（保留座位和筹码）${inHand ? '（弃牌或这手打完后）' : ''}</button>`
+       }
+       ${markAway}
+       <button class="btn" data-m="leave" ${me >= 0 && !(isLive() && hp(me)) ? '' : 'disabled'}>🚪 离座结算（让出座位）${isLive() && hp(me) ? '（这手打完才能离座）' : ''}</button>
+       <button class="btn" data-m="preview">🔈 试听声音</button>
+       <button class="btn" data-m="voice">🗣️ 选择播报声音（现在：${esc((Sound.currentVoice() || {}).name || '系统默认')}）</button>
+       <button class="btn" data-m="sound">${Sound.enabled() ? '🔊 声音：开（点这里关闭）' : '🔇 声音：关（点这里打开）'}</button>
        <button class="btn" data-m="exit">🏠 回到首页</button>
        <button class="btn center-text" data-m="close">关闭</button>`,
       onMenu,
@@ -566,10 +665,42 @@
       closeSheet();
       return send('undo');
     }
+    if (m === 'away') {
+      closeSheet();
+      return send('away', { away: true });
+    }
+    if (m === 'back') {
+      closeSheet();
+      return send('away', { away: false });
+    }
+    if (m === 'markaway') {
+      closeSheet();
+      return send('away', { seat: Number(b.dataset.seat), away: true });
+    }
     if (m === 'leave') {
-      if (!confirm('确定离座？你的筹码记录会清空。')) return;
+      if (!confirm('确定离座结算？座位会让出来，你的战绩会记在结算表里。')) return;
       closeSheet();
       return send('leave');
+    }
+    if (m === 'preview') {
+      closeSheet();
+      if (!Sound.enabled()) return toast('声音是关着的，先在菜单里打开');
+      toast('正在播放：发牌提示 → 下注播报');
+      Sound.chime();
+      setTimeout(() => {
+        Sound.say('Deal the flop');
+        Sound.chip();
+        ['Check', 'Bet 50', 'Raise to 200', 'Call', 'All in', 'Fold'].forEach((w) => Sound.say(w));
+      }, 650);
+      return;
+    }
+    if (m === 'voice') return openVoices();
+    if (m === 'sound') {
+      Sound.setEnabled(!Sound.enabled());
+      closeSheet();
+      toast(Sound.enabled() ? '声音已打开' : '声音已关闭');
+      if (Sound.enabled()) Sound.say('Sound on');
+      return;
     }
     if (m === 'exit') {
       closeSheet();
@@ -578,7 +709,121 @@
       return showLobby();
     }
     if (m === 'rebuy') return openRebuy();
+    if (m === 'adjust') return openAdjust();
     if (m === 'settings') return openSettings();
+  }
+
+  function openTakeover(seat) {
+    const old = S.seats[seat];
+    if (!old || !old.away) return;
+    const buyIn = S.settings.buyIn;
+    openSheet(
+      `<h3>接手 ${esc(old.name)} 的座位</h3>
+       <p style="color:#94a3b8;margin-top:-6px">${esc(old.name)} 暂时离席，现有 <b style="color:#fde68a">${old.stack}</b> 筹码（累计带入 ${old.totalBuyIn}）。</p>
+       <label class="field">你的名字<input id="takeName" maxlength="12" placeholder="比如：小明" value="${esc(getName())}" /></label>
+       <button class="btn primary" data-mode="inherit">继承座位和 ${old.stack} 筹码<br><small>名字换成你，带入和输赢接着 ${esc(old.name)} 的算</small></button>
+       <button class="btn" data-mode="fresh">坐这里，拿新筹码 ${buyIn}<br><small>${esc(old.name)} 按现有筹码结算离场</small></button>
+       <button class="btn center-text" data-close>取消</button>`,
+      async (e) => {
+        if (e.target.closest('[data-close]')) return closeSheet();
+        const b = e.target.closest('[data-mode]');
+        if (!b || b.disabled) return;
+        const name = $('#takeName').value.trim();
+        if (!name) return toast('请输入名字');
+        setName(name);
+        const r = await send('takeover', { seat, mode: b.dataset.mode, name });
+        if (r && r.ok) closeSheet();
+      },
+    );
+  }
+
+  let dealKey = '';
+  function renderDeal(me) {
+    const h = S.hand;
+    const pend = h && h.pending;
+    const box = $('#deal');
+    if (!pend) {
+      box.hidden = true;
+      dealKey = '';
+      return;
+    }
+    const key = `${h.no}|${h.street}|${pend.next}`;
+    const fresh = key !== dealKey;
+    dealKey = key;
+    const ended = `${STREET[h.street]}${h.street === 'preflop' ? '' : '圈'}下注结束`;
+    let cards;
+    let title;
+    let detail;
+    let ok;
+    if (pend.next === 'showdown' && !pend.deal.length) {
+      cards = '🃏🃏';
+      title = '请亮牌';
+      detail = '没弃牌的玩家翻开手牌比大小';
+      ok = 'OK，去分配底池';
+    } else if (pend.next === 'showdown') {
+      const n = { flop: 3, turn: 1, river: 1 };
+      cards = '🂠'.repeat(sum(pend.deal.map((s) => n[s])));
+      title = `请发完${pend.deal.map((s) => STREET[s]).join('、')}`;
+      detail = '没有人还能继续下注了，发完公共牌后亮牌比大小';
+      ok = 'OK，牌已发完';
+    } else {
+      const info = { flop: ['🂠🂠🂠', '请发翻牌', '发 3 张公共牌'], turn: ['🂠', '请发转牌', '发第 4 张公共牌'], river: ['🂠', '请发河牌', '发第 5 张公共牌'] }[pend.next];
+      [cards, title, detail] = info;
+      ok = `OK，${STREET[pend.next]}已发好`;
+    }
+    const live = h.order.filter((s) => !h.ps[s].folded).map(nameAt);
+    $('#dealCard').innerHTML = `
+      <div class="ended">${ended}</div>
+      <div class="cards">${cards}</div>
+      <h2>${title}</h2>
+      <div class="detail">${detail}</div>
+      <div class="pot">底池 <b>${potTotal()}</b> · 还剩 ${live.map(esc).join('、')}</div>
+      ${me >= 0 ? `<button class="ok" data-confirm>${ok}</button><div class="who">任何一位玩家点 OK 即可，所有人同步进入下一步</div>
+        <button class="undo-link" data-undo>↩️ 点错了？撤销上一步</button>` : '<div class="who">等待玩家确认…</div>'}`;
+    box.hidden = false;
+    if (fresh && navigator.vibrate) navigator.vibrate([80, 60, 80]);
+    if (fresh && me >= 0 && me === h.button) {
+      const words = pend.next === 'showdown' ? (pend.deal.length ? 'Deal the rest of the board' : 'Showdown') : `Deal the ${pend.next}`;
+      Sound.chime();
+      setTimeout(() => Sound.say(words), 650);
+    }
+  }
+  $('#deal').addEventListener('click', (e) => {
+    if (e.target.closest('[data-confirm]')) send('confirm');
+    if (e.target.closest('[data-undo]') && confirm('撤销上一步操作？所有人的画面都会回退。')) send('undo');
+  });
+
+  function openVoices() {
+    const vs = Sound.englishVoices();
+    const cur = (Sound.currentVoice() || {}).name;
+    if (!vs.length) return toast('这台手机没有可用的英文语音');
+    openSheet(
+      `<h3>选择播报声音</h3>
+       <p class="tip">点一个试听，满意就点「用这个」。iPhone 可以在 <b>设置 → 辅助功能 → 朗读内容 → 声音 → 英语</b> 里下载「增强版 / 高品质」语音，听起来更自然，下载后回到这里选择。</p>
+       ${vs
+         .map(
+           (v) => `<div class="voice-row ${v.name === cur ? 'on' : ''}">
+             <button class="btn" data-try="${esc(v.name)}">▶︎ ${esc(v.name)} <small>${esc(v.lang)}</small></button>
+             <button class="btn primary" data-use="${esc(v.name)}">${v.name === cur ? '使用中' : '用这个'}</button>
+           </div>`,
+         )
+         .join('')}
+       <button class="btn center-text" data-close>关闭</button>`,
+      (e) => {
+        if (e.target.closest('[data-close]')) return closeSheet();
+        const tr = e.target.closest('[data-try]');
+        const us = e.target.closest('[data-use]');
+        const name = (tr || us || {}).dataset?.try || (us && us.dataset.use);
+        const v = vs.find((x) => x.name === name);
+        if (!v) return;
+        speechSynthesis.cancel();
+        Sound.say('Raise to two hundred. All in!', v);
+        if (us) {
+          Sound.setVoice(v.name);
+          openVoices();
+        }
+      },
+    );
   }
 
   function openRebuy() {
@@ -625,6 +870,177 @@
       },
     );
   }
+
+  /* ------------------------------------------------------------ 声音 */
+  // 全部由浏览器现场合成：提示音用 Web Audio，英文播报用系统自带的语音（speechSynthesis），不需要音频文件
+  const Sound = (() => {
+    const KEY = 'pc_sound';
+    const VOICE_KEY = 'pc_voice';
+    let ctx = null;
+    let out = null; // 总输出（带一点混响）
+    let noise = null; // 白噪声样本，用来做筹码碰撞声
+    const enabled = () => localStorage.getItem(KEY) !== 'off';
+    const setEnabled = (on) => localStorage.setItem(KEY, on ? 'on' : 'off');
+    const record = (x) => (window.__pcSounds = window.__pcSounds || []).push(x); // 方便自动化测试检查
+
+    /* ---------- 语音 ---------- */
+    // iPhone / Mac 自带一批“趣味语音”，故意做成机器人腔，不要选
+    const NOVELTY = /albert|bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|junior|ralph|fred|kathy|grandma|grandpa|eddy|flo|reed|rocko|sandy|shelley/i;
+    const NICE = /samantha|ava|allison|susan|zoe|evan|nathan|tom|joelle|noelle|karen|daniel|serena|moira|tessa|google us english|google uk english|aria|jenny|guy/i;
+    function englishVoices() {
+      if (!('speechSynthesis' in window)) return [];
+      return speechSynthesis.getVoices().filter((v) => /^en/i.test(v.lang) && !NOVELTY.test(v.name));
+    }
+    function score(v) {
+      let s = 0;
+      if (/premium|enhanced|neural|natural/i.test(v.name)) s += 100; // 增强版 / 高品质语音
+      if (NICE.test(v.name)) s += 50;
+      if (/en[-_]US/i.test(v.lang)) s += 10;
+      if (v.localService) s += 1;
+      return s;
+    }
+    function currentVoice() {
+      const vs = englishVoices();
+      const chosen = localStorage.getItem(VOICE_KEY);
+      return vs.find((v) => v.name === chosen) || vs.sort((a, b) => score(b) - score(a))[0] || null;
+    }
+
+    /* ---------- 音频 ---------- */
+    // 手机浏览器规定：用户点过屏幕之后网页才能出声，所以在点击时“解锁”
+    function unlock() {
+      try {
+        if (navigator.audioSession) navigator.audioSession.type = 'playback'; // iPhone：尽量不受静音键影响
+      } catch (_) {}
+      try {
+        if (!ctx) setup();
+        if (ctx.state !== 'running') ctx.resume();
+      } catch (_) {}
+      try {
+        if ('speechSynthesis' in window && !unlock.spoke) {
+          const u = new SpeechSynthesisUtterance(' ');
+          u.volume = 0;
+          speechSynthesis.speak(u);
+          unlock.spoke = true;
+        }
+      } catch (_) {}
+    }
+    document.addEventListener('touchend', unlock, { passive: true });
+    document.addEventListener('click', unlock);
+
+    function setup() {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      // 白噪声
+      noise = ctx.createBuffer(1, ctx.sampleRate * 0.5, ctx.sampleRate);
+      const d = noise.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      // 混响：用衰减噪声生成一个小房间的回声
+      const len = ctx.sampleRate * 1.6;
+      const ir = ctx.createBuffer(2, len, ctx.sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const x = ir.getChannelData(ch);
+        for (let i = 0; i < len; i++) x[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3);
+      }
+      const verb = ctx.createConvolver();
+      verb.buffer = ir;
+      const wet = ctx.createGain();
+      wet.gain.value = 0.22;
+      out = ctx.createGain();
+      out.gain.value = 0.9;
+      out.connect(ctx.destination);
+      out.connect(verb).connect(wet).connect(ctx.destination);
+    }
+    const ready = () => {
+      if (!enabled()) return false;
+      unlock();
+      return !!ctx;
+    };
+
+    /** 一个铃声音符：基音 + 几个泛音，各自衰减，听起来像小铃铛 */
+    function bell(freq, at, gain) {
+      const t0 = ctx.currentTime + at;
+      [
+        [1, 1, 1.6],
+        [2.01, 0.45, 0.9],
+        [3.02, 0.22, 0.6],
+        [4.17, 0.12, 0.35],
+      ].forEach(([mult, g, dur]) => {
+        const o = ctx.createOscillator();
+        const v = ctx.createGain();
+        o.type = 'sine';
+        o.frequency.value = freq * mult;
+        v.gain.setValueAtTime(0.0001, t0);
+        v.gain.exponentialRampToValueAtTime(gain * g, t0 + 0.006);
+        v.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+        o.connect(v).connect(out);
+        o.start(t0);
+        o.stop(t0 + dur + 0.05);
+      });
+    }
+
+    /** 一次筹码碰撞：一小段经过滤波的噪声 + 一个很短的“叮” */
+    function clack(at, gain) {
+      const t0 = ctx.currentTime + at;
+      const src = ctx.createBufferSource();
+      src.buffer = noise;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 2800 + Math.random() * 1600;
+      bp.Q.value = 3;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(gain, t0 + 0.002);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.045);
+      src.connect(bp).connect(g).connect(out);
+      src.start(t0, Math.random() * 0.4, 0.06);
+      const o = ctx.createOscillator();
+      const og = ctx.createGain();
+      o.frequency.value = 4200 + Math.random() * 900;
+      og.gain.setValueAtTime(0.0001, t0);
+      og.gain.exponentialRampToValueAtTime(gain * 0.25, t0 + 0.002);
+      og.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.03);
+      o.connect(og).connect(out);
+      o.start(t0);
+      o.stop(t0 + 0.05);
+    }
+
+    /** 每轮结束提示：三个铃声音符往上走 */
+    function chime() {
+      if (!ready()) return;
+      record('chime');
+      bell(784, 0, 0.22);
+      bell(1047, 0.14, 0.2);
+      bell(1568, 0.28, 0.18);
+    }
+    /** 筹码放进池里：几枚筹码先后碰撞 */
+    function chip() {
+      if (!ready()) return;
+      record('chip');
+      let at = 0;
+      const n = 3 + Math.floor(Math.random() * 2);
+      for (let i = 0; i < n; i++) {
+        clack(at, 0.9 * Math.pow(0.7, i));
+        at += 0.03 + Math.random() * 0.05;
+      }
+    }
+    /** 英文播报 */
+    function say(text, voiceOverride) {
+      if (!enabled() || !('speechSynthesis' in window)) return;
+      record(`say:${text}`);
+      try {
+        const u = new SpeechSynthesisUtterance(text);
+        const v = voiceOverride || currentVoice();
+        if (v) {
+          u.voice = v;
+          u.lang = v.lang;
+        } else u.lang = 'en-US';
+        u.rate = 1;
+        u.pitch = 1;
+        speechSynthesis.speak(u);
+      } catch (_) {}
+    }
+    const setVoice = (name) => localStorage.setItem(VOICE_KEY, name);
+    return { enabled, setEnabled, chime, chip, say, englishVoices, currentVoice, setVoice };
+  })();
 
   /* ------------------------------------------------------------ 屏幕常亮 */
   let wakeLock = null;

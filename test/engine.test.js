@@ -15,7 +15,12 @@ function table(players, settings = { sb: 1, bb: 2, buyIn: 200 }) {
 }
 const stacks = (s) => s.seats.map((p) => (p ? p.stack : null));
 const potTotal = (s) => s.hand.order.reduce((a, x) => a + s.hand.ps[x].total, 0);
-const act = (s, seat, type, amount) => E.act(s, seat, { type, amount });
+/** 下注并自动点掉“发牌确认”（专门测试确认流程的用例直接调用 E.act） */
+const act = (s, seat, type, amount) => {
+  let n = E.act(s, seat, { type, amount });
+  while (n.hand.pending) n = E.confirmStreet(n);
+  return n;
+};
 
 test('6人局：位置标签、翻牌前加注 + 再加注（3-bet）+ 最小再加注', () => {
   let s = table({ 0: 200, 1: 200, 2: 200, 3: 200, 4: 200, 5: 200 });
@@ -332,4 +337,181 @@ test('两个不足额全下累计达到一次完整加注，重新开放加注',
   assert.equal(legal.minRaiseTo, 28);
   s = act(s, 3, 'call');
   assert.equal(s.hand.street, 'showdown');
+});
+
+
+test('每轮下注结束都暂停，确认后才进入下一街；河牌后确认才摊牌', () => {
+  let s = table({ 0: 100, 1: 100, 2: 100 });
+  s = E.startHand(s);
+  s = E.act(s, 0, { type: 'call' });
+  s = E.act(s, 1, { type: 'call' });
+  s = E.act(s, 2, { type: 'check' });
+  assert.equal(s.hand.street, 'preflop', '确认之前仍停在翻牌前');
+  assert.deepEqual(s.hand.pending, { next: 'flop', deal: ['flop'] });
+  assert.equal(s.hand.toAct, null);
+  assert.equal(E.legalActions(s, 1), null);
+  assert.throws(() => E.act(s, 1, { type: 'check' }), /请先确认发牌/);
+  assert.throws(() => E.startHand(s), /还没打完/);
+  assert.match(s.log.at(-1).text, /翻牌前下注结束，请发翻牌/);
+
+  s = E.confirmStreet(s, 'P2');
+  assert.equal(s.hand.street, 'flop');
+  assert.equal(s.hand.pending, null);
+  assert.equal(s.hand.toAct, 1);
+  assert.ok(s.log.some((l) => l.text === 'P2 点了确认'));
+  assert.throws(() => E.confirmStreet(s), /不需要确认/);
+
+  for (const [street, next] of [['flop', 'turn'], ['turn', 'river']]) {
+    for (const seat of [1, 2, 0]) s = E.act(s, seat, { type: 'check' });
+    assert.equal(s.hand.street, street);
+    assert.deepEqual(s.hand.pending, { next, deal: [next] });
+    assert.match(s.log.at(-1).text, new RegExp(`${E.STREET_NAMES[street]}圈下注结束，请发${E.STREET_NAMES[next]}`));
+    s = E.confirmStreet(s);
+    assert.equal(s.hand.street, next);
+  }
+  for (const seat of [1, 2, 0]) s = E.act(s, seat, { type: 'check' });
+  assert.equal(s.hand.street, 'river');
+  assert.deepEqual(s.hand.pending, { next: 'showdown', deal: [] });
+  assert.match(s.log.at(-1).text, /河牌圈下注结束，请亮牌/);
+  s = E.confirmStreet(s);
+  assert.equal(s.hand.street, 'showdown');
+  assert.equal(s.hand.pots[0].amount, 6);
+});
+
+test('翻牌前全下：一次确认，提示发完翻牌、转牌、河牌', () => {
+  let s = table({ 0: 50, 1: 100 });
+  s = E.startHand(s);
+  s = E.act(s, 0, { type: 'allin' });
+  s = E.act(s, 1, { type: 'call' });
+  assert.deepEqual(s.hand.pending, { next: 'showdown', deal: ['flop', 'turn', 'river'] });
+  assert.match(s.log.at(-1).text, /请发完翻牌、转牌、河牌后亮牌/);
+  s = E.confirmStreet(s);
+  assert.equal(s.hand.street, 'showdown');
+  assert.equal(s.seats[1].stack, 50, '超额部分已退回');
+});
+
+test('有人弃牌只剩一人时直接结束，不需要确认', () => {
+  let s = table({ 0: 100, 1: 100 });
+  s = E.startHand(s);
+  s = E.act(s, 0, { type: 'fold' });
+  assert.equal(s.hand.street, 'done');
+  assert.equal(s.hand.pending, null);
+});
+
+test('暂时离席：保留座位和筹码，不发牌；可以回来', () => {
+  let s = table({ 0: 100, 1: 100, 2: 150 });
+  s = E.setAway(s, 2, true);
+  assert.equal(s.seats[2].away, true);
+  assert.equal(s.seats[2].stack, 150);
+  assert.throws(() => E.setAway(s, 2, true), /已经是暂离/);
+  s = E.startHand(s);
+  assert.deepEqual(s.hand.order, [0, 1], '暂离的人不发牌');
+  // 本手进行中，在手里的人不能暂离；弃牌后可以
+  assert.throws(() => E.setAway(s, 0, true), /弃牌或打完/);
+  s = E.setAway(s, 2, false);
+  assert.equal(s.seats[2].away, false);
+  assert.ok(s.log.at(-1).text.includes('下一手加入'));
+  s = E.act(s, 0, { type: 'fold' });
+  s = E.startHand(s);
+  assert.deepEqual(s.hand.order, [1, 2, 0], '回来后下一手发牌');
+
+  // 只剩一个不在暂离的人时不能开始
+  let t2 = table({ 0: 100, 1: 100 });
+  t2 = E.setAway(t2, 1, true);
+  assert.throws(() => E.startHand(t2), /至少需要 2 位/);
+});
+
+test('接手暂离的座位：继承 = 整个座位改名；拿新筹码 = 原玩家结算离场', () => {
+  let s = table({ 0: 100, 1: 100, 2: 100 });
+  s.seats[2].stack = 260; // P2 赢了 160
+  assert.throws(() => E.takeOver(s, 2, { id: 'n1', name: '新人' }, 'inherit'), /不是暂离/);
+  s = E.setAway(s, 2, true);
+  assert.throws(() => E.takeOver(s, 2, { id: 'p0', name: 'x' }, 'inherit'), /别的座位/);
+  assert.throws(() => E.takeOver(s, 2, { id: 'n1', name: '新人' }, 'zzz'), /请选择/);
+
+  s.seats[2].rebuys = 1;
+  const inherited = E.takeOver(s, 2, { id: 'n1', name: '新人' }, 'inherit');
+  // 筹码、累计带入、补码次数都原样保留，只换名字和身份；不产生离场记录
+  assert.deepEqual(inherited.seats[2], { id: 'n1', name: '新人', stack: 260, totalBuyIn: 100, rebuys: 1, away: false });
+  assert.deepEqual(inherited.departed, []);
+  assert.match(inherited.log.at(-1).text, /新人 接手 P2 的座位和 260 筹码/);
+
+  const fresh = E.takeOver(s, 2, { id: 'n1', name: '新人' }, 'fresh');
+  assert.equal(fresh.seats[2].stack, 200);
+  assert.equal(fresh.seats[2].totalBuyIn, 200);
+  assert.deepEqual(fresh.departed, [{ name: 'P2', stack: 260, totalBuyIn: 100, net: 160 }]);
+
+  // 本手进行中也可以接手（暂离的人不在手里），从下一手开始
+  let live = E.startHand(s);
+  live = E.takeOver(live, 2, { id: 'n1', name: '新人' }, 'fresh');
+  assert.equal(live.hand.ps[2], null);
+  assert.ok(live.log.at(-1).text.includes('下一手加入'));
+
+  // 筹码为 0 也可以继承（接着补码，带入记录连续）
+  let busted = table({ 0: 100, 1: 0 });
+  busted = E.setAway(busted, 1, true);
+  busted = E.takeOver(busted, 1, { id: 'n2', name: 'x' }, 'inherit');
+  assert.equal(busted.seats[1].stack, 0);
+  assert.equal(busted.seats[1].totalBuyIn, 0);
+});
+
+test('补码次数记录；离座会留下结算记录', () => {
+  let s = table({ 0: 0, 1: 100 });
+  assert.equal(s.seats[0].rebuys, 0);
+  s = E.rebuy(s, 0);
+  s = E.rebuy(s, 0);
+  assert.equal(s.seats[0].rebuys, 2);
+  assert.equal(s.seats[0].totalBuyIn, 400);
+  assert.match(s.log.at(-1).text, /第 2 次/);
+  s = E.leave(s, 0);
+  assert.deepEqual(s.departed, [{ name: 'P0', stack: 400, totalBuyIn: 400, net: 0 }]);
+});
+
+test('入座时可以填自己的筹码和带入（接着之前的牌局）', () => {
+  let s = E.createTable({ buyIn: 200 });
+  s = E.sit(s, 0, { id: 'a', name: '小明' }, { stack: 350, totalBuyIn: 200 });
+  assert.deepEqual(s.seats[0], { id: 'a', name: '小明', stack: 350, totalBuyIn: 200, rebuys: 0, away: false });
+  assert.match(s.log.at(-1).text, /小明 坐下，筹码 350，带入 200（赢 150）/);
+  // 不填就用默认带入
+  s = E.sit(s, 1, { id: 'b', name: '小红' }, { stack: '', totalBuyIn: '' });
+  assert.equal(s.seats[1].stack, 200);
+  assert.equal(s.seats[1].totalBuyIn, 200);
+  assert.match(s.log.at(-1).text, /小红 坐下，带入 200$/);
+  assert.throws(() => E.sit(s, 2, { id: 'c', name: 'x' }, { stack: -1 }), /筹码必须/);
+  assert.throws(() => E.sit(s, 2, { id: 'c', name: 'x' }, { stack: 1.5 }), /筹码必须/);
+  assert.throws(() => E.sit(s, 2, { id: 'c', name: 'x' }, { totalBuyIn: 'abc' }), /带入必须/);
+});
+
+test('修改自己的筹码 / 带入；打牌中（未弃牌）不能改', () => {
+  let s = table({ 0: 100, 1: 100 });
+  s = E.adjustChips(s, 0, { stack: 120, totalBuyIn: 150 });
+  assert.equal(s.seats[0].stack, 120);
+  assert.equal(s.seats[0].totalBuyIn, 150);
+  assert.match(s.log.at(-1).text, /P0 修改了自己的筹码 100 → 120，带入 100 → 150/);
+  assert.throws(() => E.adjustChips(s, 0, { stack: 120, totalBuyIn: 150 }), /没有变化/);
+  s = E.adjustChips(s, 0, { totalBuyIn: 120 });
+  assert.equal(s.seats[0].stack, 120, '只改带入时筹码不变');
+  s = E.startHand(s);
+  const actor = s.hand.toAct;
+  assert.throws(() => E.adjustChips(s, actor, { stack: 1 }), /这一手还没打完/);
+  s = E.act(s, actor, { type: 'fold' });
+  s = E.adjustChips(s, actor, { stack: 500 });
+  assert.equal(s.seats[actor].stack, 500);
+});
+
+test('零和检查：所有人（含已离场）的盈亏合计；打牌中不检查', () => {
+  let s = table({ 0: 100, 1: 100, 2: 100 });
+  assert.equal(E.netBalance(s), 0);
+  s = E.startHand(s);
+  assert.equal(E.netBalance(s), null, '打牌中筹码在底池里，不检查');
+  s = E.act(s, s.hand.toAct, { type: 'raise', amount: 10 });
+  s = E.act(s, s.hand.toAct, { type: 'fold' });
+  s = E.act(s, s.hand.toAct, { type: 'fold' });
+  assert.equal(E.netBalance(s), 0, '打完一手仍然是零和');
+  s = E.leave(s, 1);
+  assert.equal(E.netBalance(s), 0, '离场的人也算在内');
+  s = E.adjustChips(s, 0, { stack: s.seats[0].stack + 50 });
+  assert.equal(E.netBalance(s), 50);
+  s = E.sit(s, 1, { id: 'n', name: '新人' }, { stack: 50, totalBuyIn: 100 });
+  assert.equal(E.netBalance(s), 0, '有人输 50、有人赢 50，合计回到 0');
 });

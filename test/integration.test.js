@@ -93,6 +93,14 @@ test('3 台手机：建房、入座、一手完整对局、同步、断线重连
 
   assert.ok((await c2.emit('action', { type: 'call' })).ok);
   await settle();
+  // 翻牌前下注结束：所有手机都看到“请发翻牌”，下注被锁住，直到有人点 OK
+  for (const x of [a, b, c2]) assert.deepEqual(x.state.hand.pending, { next: 'flop', deal: ['flop'] });
+  const locked = await b.emit('action', { type: 'check' });
+  assert.equal(locked.ok, false);
+  assert.match(locked.error, /请先确认发牌/);
+  assert.ok((await c2.emit('confirm')).ok);
+  await settle();
+  assert.equal(a.state.hand.pending, null);
   assert.equal(a.state.hand.street, 'flop');
   assert.equal(a.state.hand.toAct, 2, '翻牌后从 BTN 左手边（SB）开始');
 
@@ -155,6 +163,9 @@ test('全下 + 边池 + 摊牌平分（经由服务器）', async () => {
   assert.ok((await xs[1].emit('action', { type: 'allin' })).ok);
   assert.ok((await xs[2].emit('action', { type: 'call' })).ok);
   await settle();
+  assert.deepEqual(xs[2].state.hand.pending, { next: 'showdown', deal: ['flop', 'turn', 'river'] });
+  assert.ok((await xs[0].emit('confirm')).ok);
+  await settle();
   const s = xs[2].state;
   assert.equal(s.hand.street, 'showdown');
   assert.deepEqual(s.hand.pots, [{ amount: 300, eligible: [0, 1, 2] }]);
@@ -171,5 +182,84 @@ test('全下 + 边池 + 摊牌平分（经由服务器）', async () => {
   await settle();
   assert.equal(xs[0].state.seats[1].stack, 100);
   assert.equal(xs[0].state.seats[1].totalBuyIn, 200);
+  assert.equal(xs[0].state.seats[1].rebuys, 1);
   for (const x of xs) x.sock.disconnect();
+});
+
+
+test('暂时离席、把离线的人设为暂离、新人接手座位', async () => {
+  const [a, b, c] = ['awayaaaaaa', 'awaybbbbbb', 'awaycccccc'].map(client);
+  const { code } = await a.emit('create', { settings: { buyIn: 100 } });
+  for (const [i, x] of [a, b, c].entries()) {
+    await x.join(code);
+    assert.ok((await x.emit('sit', { seat: i, name: `玩家${i + 1}` })).ok);
+  }
+  // 在线的人不能被别人设为暂离
+  const r1 = await a.emit('away', { seat: 1, away: true });
+  assert.equal(r1.ok, false);
+  assert.match(r1.error, /还在线/);
+  // 自己暂离
+  assert.ok((await b.emit('away', { away: true })).ok);
+  await settle();
+  assert.equal(a.state.seats[1].away, true);
+  // c 离线后，a 可以把 c 设为暂离
+  c.sock.disconnect();
+  await settle();
+  assert.ok((await a.emit('away', { seat: 2, away: true })).ok);
+  await settle();
+  assert.equal(a.state.seats[2].away, true);
+  // 只剩 1 人在座，不能开始
+  assert.equal((await a.emit('start')).ok, false);
+
+  // 新人 d 接手 b 的座位（继承筹码），新人 e 接手 c 的座位（拿新筹码）
+  const d = client('awaydddddd');
+  const e = client('awayeeeeee');
+  await d.join(code);
+  await e.join(code);
+  assert.ok((await d.emit('takeover', { seat: 1, mode: 'inherit', name: '阿德' })).ok);
+  assert.ok((await e.emit('takeover', { seat: 2, mode: 'fresh', name: '阿怡' })).ok);
+  await settle();
+  assert.equal(a.state.seats[1].name, '阿德');
+  assert.equal(a.state.seats[1].stack, 100);
+  assert.equal(a.state.seats[2].name, '阿怡');
+  assert.equal(a.state.seats[1].totalBuyIn, 100);
+  assert.deepEqual(a.state.departed.map((x) => x.name), ['玩家3'], '继承座位不产生离场记录');
+  // b 原来的 token 已经不在座位上了
+  await settle();
+  assert.equal(b.seat(), -1);
+  assert.equal(d.seat(), 1);
+  assert.ok((await a.emit('start')).ok);
+  await settle();
+  assert.deepEqual(a.state.hand.order, [0, 1, 2]);
+  for (const x of [a, b, d, e]) x.sock.disconnect();
+});
+
+
+test('新开一桌：入座时填筹码和带入，修改自己的数字，非零和时 balance ≠ 0', async () => {
+  const [a, b] = ['chipaaaaaa', 'chipbbbbbb'].map(client);
+  const { code } = await a.emit('create', { settings: { buyIn: 200 } });
+  await a.join(code);
+  await b.join(code);
+  assert.ok((await a.emit('sit', { seat: 0, name: '小明', stack: '350', totalBuyIn: '200' })).ok);
+  await settle();
+  assert.equal(b.state.seats[0].stack, 350);
+  assert.equal(b.state.balance, 150, '只有一人入座：+150，不是零和');
+  assert.ok((await b.emit('sit', { seat: 3, name: '小红', stack: 50, totalBuyIn: 200 })).ok);
+  await settle();
+  assert.equal(a.state.balance, 0, '两人都填完：+150 −150 = 0');
+  // 改自己的
+  assert.ok((await b.emit('adjust', { stack: 60, totalBuyIn: 200 })).ok);
+  await settle();
+  assert.equal(a.state.seats[3].stack, 60);
+  assert.equal(a.state.balance, 10);
+  // 撤销修改
+  assert.ok((await a.emit('undo')).ok);
+  await settle();
+  assert.equal(a.state.seats[3].stack, 50);
+  assert.equal(a.state.balance, 0);
+  // 打牌中 balance 为 null
+  assert.ok((await a.emit('start')).ok);
+  await settle();
+  assert.equal(a.state.balance, null);
+  for (const x of [a, b]) x.sock.disconnect();
 });

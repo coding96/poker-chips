@@ -57,6 +57,8 @@ function view(room) {
     button: st.button,
     handNo: st.handNo,
     hand: st.hand,
+    departed: st.departed || [],
+    balance: E.netBalance(st),
     log: st.log.slice(-15),
     legal: toAct != null ? E.legalActions(st, toAct) : null,
     canUndo: room.history.length > 0,
@@ -159,9 +161,16 @@ io.on('connection', (socket) => {
     return { pid, code };
   });
 
-  handle('sit', ({ seat, name }) => {
+  handle('sit', ({ seat, name, stack, totalBuyIn }) => {
     const room = getRoom();
-    mutate(room, (s) => E.sit(s, seat, { id: socket.data.pid, name }), 'sit');
+    mutate(room, (s) => E.sit(s, seat, { id: socket.data.pid, name }, { stack, totalBuyIn }), 'sit');
+  });
+
+  // 只能改自己的筹码 / 带入
+  handle('adjust', ({ stack, totalBuyIn }) => {
+    const room = getRoom();
+    const seat = requireSeat(room);
+    mutate(room, (s) => E.adjustChips(s, seat, { stack, totalBuyIn }), 'undoable');
   });
 
   handle('leave', () => {
@@ -180,6 +189,30 @@ io.on('connection', (socket) => {
     const room = getRoom();
     const seat = requireSeat(room);
     mutate(room, (s) => E.act(s, seat, { type, amount }), 'undoable');
+  });
+
+  handle('confirm', () => {
+    const room = getRoom();
+    const seat = requireSeat(room);
+    mutate(room, (s) => E.confirmStreet(s, s.seats[seat].name), 'undoable');
+  });
+
+  // 暂时离席 / 回来。自己随时可以；把别人设为暂离只限对方已离线
+  handle('away', ({ seat, away }) => {
+    const room = getRoom();
+    const me = requireSeat(room);
+    const target = seat == null ? me : Number(seat);
+    if (target !== me) {
+      const p = room.state.seats[target];
+      if (!away) throw new UserError('只有本人才能回到座位');
+      if (p && (room.online.get(p.id) || 0) > 0) throw new UserError(`${p.name} 还在线，请让本人点暂离`);
+    }
+    mutate(room, (s) => E.setAway(s, target, !!away), 'clear');
+  });
+
+  handle('takeover', ({ seat, mode, name }) => {
+    const room = getRoom();
+    mutate(room, (s) => E.takeOver(s, seat, { id: socket.data.pid, name }, mode), 'clear');
   });
 
   handle('showdown', ({ winners }) => {
